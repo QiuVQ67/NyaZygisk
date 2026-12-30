@@ -325,12 +325,30 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
     return false;
 }
 
+// Appends [start, end) minus [exclude_base, exclude_end) to *out (if out != nullptr).
+void append_span_outside_exclude(std::vector<AddrSpan> *out, uintptr_t start, uintptr_t end,
+                                 uintptr_t exclude_base, uintptr_t exclude_end) {
+    if (out == nullptr || end <= start) return;
+    if (exclude_end > exclude_base) {
+        if (start < exclude_base) {
+            out->push_back(AddrSpan{start, std::min<uintptr_t>(end, exclude_base)});
+        }
+        if (end > exclude_end) {
+            out->push_back(AddrSpan{std::max<uintptr_t>(start, exclude_end), end});
+        }
+    } else {
+        out->push_back(AddrSpan{start, end});
+    }
+}
+
 // Single-pass /proc/self/maps scan: locates "[anon:cfi shadow]" recording each
-// sub-VMA's exact original permissions, and optionally collects all PROT_EXEC VMAs
-// outside [exclude_base, exclude_base + exclude_size).
+// sub-VMA's exact original permissions, optionally collects all PROT_EXEC VMAs
+// (out_other_exec_spans) and/or every VMA regardless of protection (out_all_spans),
+// both trimmed to the outside of [exclude_base, exclude_base + exclude_size).
 [[nodiscard]] bool scan_cfi_maps(CfiShadowRange *out_shadow,
                                  std::vector<AddrSpan> *out_other_exec_spans = nullptr,
-                                 uintptr_t exclude_base = 0, size_t exclude_size = 0) {
+                                 uintptr_t exclude_base = 0, size_t exclude_size = 0,
+                                 std::vector<AddrSpan> *out_all_spans = nullptr) {
     std::array<char, 4096> io_buf{};
     ScopedWipe wipe_io(io_buf);
     ScopedFile fp{fopen("/proc/self/maps", "re")};
@@ -375,18 +393,15 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
                 run.spans.push_back(CfiShadowSpan{start, end, prot});
             }
             if (run.end - run.start > best.end - best.start) best = run;
-        } else if (out_other_exec_spans != nullptr && (prot & PROT_EXEC) != 0) {
-            if (exclude_end > exclude_base) {
-                if (start < exclude_base) {
-                    out_other_exec_spans->push_back(
-                        AddrSpan{start, std::min<uintptr_t>(end, exclude_base)});
-                }
-                if (end > exclude_end) {
-                    out_other_exec_spans->push_back(
-                        AddrSpan{std::max<uintptr_t>(start, exclude_end), end});
-                }
-            } else {
-                out_other_exec_spans->push_back(AddrSpan{start, end});
+        } else {
+            if (out_other_exec_spans != nullptr && (prot & PROT_EXEC) != 0) {
+                append_span_outside_exclude(out_other_exec_spans, start, end, exclude_base,
+                                            exclude_end);
+            }
+            if (out_all_spans != nullptr) {
+                // Every VMA, including non-executable and PROT_NONE ones: needed to
+                // prove that a whole 512 MiB VA window is empty.
+                append_span_outside_exclude(out_all_spans, start, end, exclude_base, exclude_end);
             }
         }
     }
@@ -435,7 +450,13 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
 
     CfiShadowRange shadow;
     std::vector<AddrSpan> occupied_spans = runtime_spans;
-    if (!scan_cfi_maps(&shadow, &occupied_spans, exclude_base, exclude_size)) return;
+    // Same runtime spans plus every /proc/self/maps VMA outside the exclude interval:
+    // used to prove the VA window backing an emptied shadow page is exclusively ours.
+    std::vector<AddrSpan> all_other_spans = runtime_spans;
+    if (!scan_cfi_maps(&shadow, &occupied_spans, exclude_base, exclude_size,
+                       &all_other_spans)) {
+        return;
+    }
 
     const uintptr_t shadow_bytes = shadow.end - shadow.start;
     std::sort(candidates.begin(), candidates.end());
@@ -502,8 +523,8 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
         total_cleared += cleared;
         const bool page_empty = cleared > 0 && is_page_all_zero(page_addr, pg);
 
-        // Never mprotect back to PROT_NONE without Bionic's g_dl_mutex; keep orig_prot
-        // (which has PROT_READ) so concurrent __cfi_slowpath reads see 0 without faulting.
+        // Keep orig_prot (which has PROT_READ) by default: without Bionic's g_dl_mutex a
+        // concurrent __cfi_slowpath read must see the zeroed slot instead of faulting.
         bool prot_restored = true;
         if (need_mprotect &&
             mprotect(reinterpret_cast<void *>(page_addr), pg, orig_prot) != 0) {
@@ -512,6 +533,35 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
         }
         if (page_empty && need_mprotect && prot_restored) {
             static_cast<void>(madvise(reinterpret_cast<void *>(page_addr), pg, MADV_DONTNEED));
+
+            // Each 4 KiB shadow page backs exactly one 512 MiB VA window (pg << 17). If
+            // that window holds no mapping other than the range being dropped, no live
+            // granule can read this page again, so dropping PROT_READ is safe and lets
+            // the kernel merge the all-zero page back into the neighbouring PROT_NONE
+            // shadow VMAs. A later mapping in the window re-populates the page on demand,
+            // exactly like an untouched window.
+            if (pg <= (UINTPTR_MAX >> 17)) {
+                const uintptr_t win_size = static_cast<uintptr_t>(pg) << 17;
+                const uintptr_t page_index = (page_addr - shadow.start) / pg;
+                if (page_index <= UINTPTR_MAX / win_size) {
+                    const uintptr_t win_start = page_index * win_size;
+                    if (win_start <= UINTPTR_MAX - win_size) {
+                        const uintptr_t win_end = win_start + win_size;
+                        bool window_is_exclusive = true;
+                        for (const auto &s : all_other_spans) {
+                            if (s.end <= s.start) continue;
+                            if (s.start < win_end && s.end > win_start) {
+                                window_is_exclusive = false;
+                                break;
+                            }
+                        }
+                        if (window_is_exclusive &&
+                            mprotect(reinterpret_cast<void *>(page_addr), pg, PROT_NONE) != 0) {
+                            LOGE("cfi-shadow: empty exclusive page back to PROT_NONE failed");
+                        }
+                    }
+                }
+            }
         }
 
         idx = next;
