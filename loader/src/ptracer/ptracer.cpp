@@ -415,6 +415,281 @@ private:
 /**
  * @brief Shared logic to remotely load and initialize the injected library.
  */
+
+#if defined(__LP64__)
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+// ELF64 PT_LOAD span that ANDROID_DLEXT_RESERVED_ADDRESS has to cover.
+struct Elf64LoadSpan {
+    uintptr_t start_vaddr = 0;
+    size_t load_size = 0;
+};
+
+bool compute_elf64_load_span(const char *lib_path, Elf64LoadSpan &out) {
+    if (lib_path == nullptr) return false;
+    const long page_size_l = sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return false;
+    const uintptr_t pg = static_cast<uintptr_t>(page_size_l);
+    if ((pg & (pg - 1)) != 0) return false;
+    const int fd = open(lib_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    Elf64_Ehdr ehdr{};
+    const ssize_t hdr_n = pread(fd, &ehdr, sizeof(ehdr), 0);
+    if (hdr_n != static_cast<ssize_t>(sizeof(ehdr)) ||
+        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
+        close(fd);
+        return false;
+    }
+    std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+    const size_t ph_bytes = phdrs.size() * sizeof(Elf64_Phdr);
+    const ssize_t ph_n = pread(fd, phdrs.data(), ph_bytes, static_cast<off_t>(ehdr.e_phoff));
+    close(fd);
+    if (ph_n != static_cast<ssize_t>(ph_bytes)) return false;
+
+    // Match bionic phdr_table_get_load_size(): raw PT_LOAD extremes, aligned to the
+    // runtime page size only. The window is 512 MiB aligned, so p_align is satisfied by
+    // construction; rounding max_vaddr up to p_align would leave a PROT_NONE tail.
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_vaddr = 0;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
+        const uintptr_t seg_end = ph.p_vaddr + ph.p_memsz;
+        if (seg_end > max_vaddr) max_vaddr = seg_end;
+    }
+    if (min_vaddr >= max_vaddr) return false;
+    const uintptr_t aligned_min = min_vaddr & ~(pg - 1);
+    const uintptr_t aligned_max = (max_vaddr + pg - 1) & ~(pg - 1);
+    if (aligned_min >= aligned_max) return false;
+    out.start_vaddr = aligned_min;
+    out.load_size = static_cast<size_t>(aligned_max - aligned_min);
+    return true;
+}
+
+// Bionic keeps one 4 KiB CFI shadow page per 512 MiB VA window (2 bytes per 256 KiB
+// granule). A shadow page that is still PROT_NONE has never been written, so its window
+// belongs to no loaded image. Walk outward from the middle of the shadow array.
+bool find_private_cfi_window(const std::vector<MapInfo> &maps, size_t skip,
+                             uintptr_t &out_window) {
+    const long page_size_l = sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return false;
+    const uintptr_t pg = static_cast<uintptr_t>(page_size_l);
+    if ((pg & (pg - 1)) != 0) return false;
+    // One CFI shadow page (pg bytes) per (pg << 17) bytes of VA: 512 MiB with 4 KiB pages,
+    // 2 GiB with 16 KiB pages. Bionic reserves the shadow for the full 48-bit VA space
+    // (524288 pages), but a 39-bit kernel (0x80_0000_0000) can only address the first
+    // max_mapped_end / window_size windows; clamp the scan to that usable range.
+    const uintptr_t window_size = pg << 17;
+    // [anon:cfi shadow] can be split into several VMAs (the first one may be only a few
+    // pages), so aggregate every matching range instead of stopping at the first hit.
+    uintptr_t shadow_base = UINTPTR_MAX;
+    uintptr_t shadow_end = 0;
+    for (const auto &m : maps) {
+        if (m.path.find("cfi shadow") == std::string::npos) continue;
+        if (m.start < shadow_base) shadow_base = m.start;
+        if (m.end > shadow_end) shadow_end = m.end;
+    }
+    if (shadow_base >= shadow_end) return false;
+    const size_t shadow_pages = static_cast<size_t>(shadow_end - shadow_base) / pg;
+    uintptr_t max_mapped_end = 0;
+    for (const auto &m : maps) {
+        if (m.end > max_mapped_end) max_mapped_end = m.end;
+    }
+    const size_t max_usable_pages =
+        std::min(shadow_pages, static_cast<size_t>(max_mapped_end / window_size));
+    if (max_usable_pages <= 32) return false;
+
+    const size_t first = std::max<size_t>(16, max_usable_pages / 4);
+    const size_t last = max_usable_pages - 16;
+    if (first >= last) return false;
+    const size_t span = last - first;
+    const size_t mid = first + span / 2;
+    const size_t max_steps = span < 4096 ? span : 4096;
+    size_t seen = 0;
+    for (size_t step = 0; step < max_steps; ++step) {
+        const size_t index = (step & 1U) ? (mid + (step + 1) / 2) : (mid - step / 2);
+        if (index < first || index >= last) continue;
+        const uintptr_t shadow_page = shadow_base + static_cast<uintptr_t>(index) * pg;
+        const MapInfo *shadow_map = nullptr;
+        for (const auto &m : maps) {
+            if (m.start <= shadow_page && shadow_page < m.end &&
+                m.path.find("cfi shadow") != std::string::npos) {
+                shadow_map = &m;
+                break;
+            }
+        }
+        if (shadow_map == nullptr || shadow_map->perms != 0) continue;
+        const uintptr_t window = static_cast<uintptr_t>(index) * window_size;
+        if (window == 0 || window > UINTPTR_MAX - window_size) continue;
+        if (window + window_size > max_mapped_end) continue;
+        bool overlap = false;
+        for (const auto &m : maps) {
+            if (m.start < window + window_size && window < m.end) {
+                overlap = true;
+                break;
+            }
+        }
+        if (overlap) continue;
+        if (seen++ < skip) continue;
+        out_window = window;
+        return true;
+    }
+    return false;
+}
+
+void remote_munmap_quiet(int pid, struct user_regs_struct &regs, uintptr_t munmap_fn,
+                         uintptr_t return_addr, uintptr_t addr, size_t size) {
+    std::vector<long> args{static_cast<long>(addr), static_cast<long>(size)};
+    bool ok = false;
+    remote_call(pid, regs, munmap_fn, return_addr, args, &ok);
+}
+
+// A PROT_NONE reservation of one 512 MiB CFI shadow window in the tracee. It stays mapped
+// after a successful load (that is what keeps the window exclusive); the destructor
+// releases it when the load failed.
+struct RemoteWindowReservation {
+    int pid = -1;
+    struct user_regs_struct *regs = nullptr;
+    uintptr_t munmap_fn = 0;
+    uintptr_t return_addr = 0;
+    uintptr_t addr = 0;
+    size_t size = 0;
+    bool armed = false;
+
+    void disarm() { armed = false; }
+
+    void reset() {
+        if (armed && pid > 0 && regs != nullptr && munmap_fn != 0 && addr != 0 && size != 0) {
+            remote_munmap_quiet(pid, *regs, munmap_fn, return_addr, addr, size);
+        }
+        armed = false;
+        addr = 0;
+        size = 0;
+    }
+
+    ~RemoteWindowReservation() { reset(); }
+};
+;
+
+int read_remote_errno(int pid, struct user_regs_struct &regs, uintptr_t errno_fn,
+                      uintptr_t return_addr) {
+    if (errno_fn == 0) return 0;
+    std::vector<long> no_args;
+    bool ok = false;
+    const auto ptr = remote_call(pid, regs, errno_fn, return_addr, no_args, &ok);
+    if (!ok || ptr == 0) return 0;
+    int value = 0;
+    if (read_proc(pid, static_cast<uintptr_t>(ptr), &value, sizeof(value)) !=
+        static_cast<ssize_t>(sizeof(value))) {
+        return 0;
+    }
+    return value;
+}
+
+bool reserve_remote_cfi_window(int pid, struct user_regs_struct &regs,
+                               const std::vector<MapInfo> &maps, uintptr_t return_addr,
+                               uintptr_t mmap_fn, uintptr_t munmap_fn, uintptr_t errno_fn,
+                               size_t load_size, RemoteWindowReservation &reservation,
+                               uintptr_t &out_window) {
+    if (load_size == 0) return false;
+    for (size_t attempt = 0; attempt < 4; ++attempt) {
+        uintptr_t window = 0;
+        if (!find_private_cfi_window(maps, attempt, window)) break;
+        // Reserve only the bytes the loader will actually map (load_size), never the
+        // whole 512 MiB window: after a successful load no PROT_NONE placeholder is left.
+        std::vector<long> args{static_cast<long>(window),
+                               static_cast<long>(load_size),
+                               PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                               -1,
+                               0};
+        bool call_ok = false;
+        auto ret = remote_call(pid, regs, mmap_fn, return_addr, args, &call_ok);
+        if (!call_ok) {
+            LOGW("cfi window: remote mmap(PROT_NONE) did not return cleanly in pid %d", pid);
+            return false;
+        }
+        bool reserved = (ret == window);
+        if (!reserved && static_cast<long>(ret) == -1) {
+            const int err = read_remote_errno(pid, regs, errno_fn, return_addr);
+            if (err == EINVAL || err == EOPNOTSUPP) {
+                // Kernels without MAP_FIXED_NOREPLACE: pass window as a plain hint.
+                // Never fall back to MAP_FIXED (it would clobber an existing mapping).
+                args[3] = MAP_PRIVATE | MAP_ANONYMOUS;
+                bool retry_ok = false;
+                auto retry = remote_call(pid, regs, mmap_fn, return_addr, args, &retry_ok);
+                if (!retry_ok) {
+                    LOGW("cfi window: remote hint mmap did not return cleanly in pid %d", pid);
+                    return false;
+                }
+                if (retry == window) {
+                    reserved = true;
+                } else if (static_cast<long>(retry) != -1) {
+                    remote_munmap_quiet(pid, regs, munmap_fn, return_addr, retry, load_size);
+                }
+            }
+        } else if (!reserved && static_cast<long>(ret) != -1) {
+            remote_munmap_quiet(pid, regs, munmap_fn, return_addr, ret, load_size);
+        }
+        if (!reserved) continue;
+        reservation.pid = pid;
+        reservation.regs = &regs;
+        reservation.munmap_fn = munmap_fn;
+        reservation.return_addr = return_addr;
+        reservation.addr = window;
+        reservation.size = load_size;
+        reservation.armed = true;
+        out_window = window;
+        return true;
+    }
+    return false;
+}
+
+struct PrivateCfiWindow {
+    uintptr_t addr = 0;
+    size_t load_size = 0;
+    bool valid() const { return addr != 0 && load_size != 0; }
+};
+
+bool prepare_private_cfi_window(int pid, struct user_regs_struct &regs,
+                                const std::vector<MapInfo> &maps,
+                                const std::vector<MapInfo> &local_map, uintptr_t return_addr,
+                                const char *lib_path, RemoteWindowReservation &reservation,
+                                PrivateCfiWindow &out) {
+    Elf64LoadSpan span;
+    if (!compute_elf64_load_span(lib_path, span)) {
+        LOGW("cfi window: cannot read the ELF64 PT_LOAD span of %s", lib_path);
+        return false;
+    }
+    const auto mmap_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "mmap"));
+    const auto munmap_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "munmap"));
+    const auto errno_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "__errno"));
+    if (mmap_fn == 0 || munmap_fn == 0) {
+        LOGW("cfi window: remote libc mmap/munmap unavailable in pid %d", pid);
+        return false;
+    }
+    uintptr_t window = 0;
+    if (!reserve_remote_cfi_window(pid, regs, maps, return_addr, mmap_fn, munmap_fn, errno_fn,
+                                   span.load_size, reservation, window)) {
+        LOGW("cfi window: no free 512 MiB window could be reserved in pid %d", pid);
+        return false;
+    }
+    out.addr = window;
+    out.load_size = span.load_size;
+    LOGI("cfi window: reserved exclusive 512 MiB window 0x%" PRIxPTR " for %s (load_size 0x%zx)",
+         window, lib_path, span.load_size);
+    return true;
+}
+#endif  // defined(__LP64__)
+
 static bool execute_remote_injection(int pid, struct user_regs_struct &regs, const char *lib_path,
                                      TraceMode mode, bool *hooked,
                                      bool *rollback_failed = nullptr) {
@@ -577,6 +852,11 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         (mode == TraceMode::INIT_AGENT) ? std::chrono::milliseconds{1500}
                                         : std::chrono::milliseconds{0};
     const bool init_honor_abort = (mode == TraceMode::INIT_AGENT);
+
+#if defined(__LP64__)
+    RemoteWindowReservation cfi_window;
+    PrivateCfiWindow cfi_priv;
+#endif
 
     if (mode == TraceMode::ZN_OTHER) {
         auto socket_fn = find_func_addr(pid, local_map, map, "libc.so", "socket");
@@ -774,6 +1054,15 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         android_dlextinfo dlext{};
         dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
         dlext.library_fd = remote_lib_fd.get();
+#if defined(__LP64__)
+        // Also load the fd-backed ZN copy into an exclusive 512 MiB CFI shadow window.
+        if (prepare_private_cfi_window(pid, regs, map, local_map, ret_addr, lib_path,
+                                       cfi_window, cfi_priv)) {
+            dlext.flags |= ANDROID_DLEXT_RESERVED_ADDRESS;
+            dlext.reserved_addr = reinterpret_cast<void *>(cfi_priv.addr);
+            dlext.reserved_size = cfi_priv.load_size;
+        }
+#endif
         auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
         if (!remote_lib_name || !remote_dlext) return false;
         // Use a non-executable address inside the target main executable as the
@@ -801,6 +1090,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             return false;
         }
         if (remote_handle == 0) {
+#if defined(__LP64__)
+            // The reserved-address attempt failed: release the PROT_NONE placeholder
+            // before the namespace retry, which loads without ANDROID_DLEXT_RESERVED_ADDRESS.
+            cfi_window.reset();
+            cfi_priv = PrivateCfiWindow{};
+#endif
             // Isolated Treble/APEX namespaces (e.g. [vendor] default) reject FD-backed loads
             // whose realpath lives under /data. Retry in a non-isolated SHARED clone of somain's
             // default namespace so DT_NEEDED lookup and vendor links stay intact, and subsequent
@@ -856,6 +1151,9 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             }
         }
         remote_lib_fd.reset();
+#if defined(__LP64__)
+        if (remote_handle != 0) cfi_window.disarm();
+#endif
         if (remote_handle == 0) {
             remote_boot_fd.reset();
         }
@@ -886,6 +1184,54 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                 }
             }
         }
+#if defined(__LP64__)
+        // Load libzygisk.so into an exclusive 512 MiB CFI shadow window: its shadow page
+        // then holds no system library's granules, so a post-fork slot clear zeroes the
+        // whole page and the MADV_DONTNEED purge is finally taken in every child.
+        if (remote_handle == 0 && mode != TraceMode::INIT_AGENT &&
+            strstr(lib_path, "libzygisk.so") != nullptr) {
+            if (prepare_private_cfi_window(pid, regs, map, local_map,
+                                           reinterpret_cast<uintptr_t>(libc_return_addr), lib_path,
+                                           cfi_window, cfi_priv)) {
+                auto android_dlopen_ext_fn =
+                    find_func_addr(pid, local_map, map, "libdl.so", "android_dlopen_ext");
+                auto remote_lib_path = stack_cleaner.push(regs, lib_path);
+                android_dlextinfo dlext{};
+                dlext.flags = ANDROID_DLEXT_RESERVED_ADDRESS;
+                dlext.reserved_addr = reinterpret_cast<void *>(cfi_priv.addr);
+                dlext.reserved_size = cfi_priv.load_size;
+                auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
+                if (android_dlopen_ext_fn == nullptr || remote_lib_path == 0 ||
+                    remote_dlext == 0) {
+                    LOGW("cfi window: android_dlopen_ext unavailable in pid %d; using dlopen",
+                         pid);
+                    cfi_window.reset();
+                } else {
+                    std::vector<long> ext_args{static_cast<long>(remote_lib_path), RTLD_NOW,
+                                               static_cast<long>(remote_dlext)};
+                    bool dlopen_ext_ok = false;
+                    remote_handle = remote_call(
+                        pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
+                        reinterpret_cast<uintptr_t>(libc_return_addr), ext_args, &dlopen_ext_ok,
+                        init_call_timeout, init_honor_abort);
+                    if (!dlopen_ext_ok) {
+                        LOGE("cfi window: android_dlopen_ext did not return cleanly in pid %d",
+                             pid);
+                        return false;
+                    }
+                    if (remote_handle != 0) {
+                        cfi_window.disarm();
+                        LOGI("cfi window: libzygisk.so loaded in exclusive window 0x%" PRIxPTR,
+                             cfi_priv.addr);
+                    } else {
+                        LOGW("cfi window: reserved-address load rejected in pid %d; using dlopen",
+                             pid);
+                        cfi_window.reset();
+                    }
+                }
+            }
+        }
+#endif
         if (remote_handle == 0) {
             LOGV("executing remote call to dlopen(\"%s\")", lib_path);
             auto remote_lib_path = stack_cleaner.push(regs, lib_path);
