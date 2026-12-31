@@ -4,6 +4,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -311,6 +312,19 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
     return true;
 }
 
+// True on Linux >= 5.17, where PR_SET_VMA_ANON_NAME deep-copies the name into the
+// kernel at prctl() time. Older kernels keep the userspace pointer in the VMA, which
+// would dangle once libzygisk.so is unmapped, so naming is gated on this. Stack-only
+// (no function-local static) to avoid pulling in any C++ guard/futex state.
+[[nodiscard]] bool is_kernel_at_least_5_17() noexcept {
+    struct utsname uts {};
+    if (uname(&uts) != 0) return false;
+    int major = 0;
+    int minor = 0;
+    if (sscanf(uts.release, "%d.%d", &major, &minor) != 2) return false;
+    return major > 5 || (major == 5 && minor >= 17);
+}
+
 [[nodiscard]] bool granule_overlaps_spans(uintptr_t granule,
                                           std::span<const AddrSpan> spans) noexcept {
     const uintptr_t g_start = granule << kCfiShadowGranularity;
@@ -555,9 +569,35 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
                                 break;
                             }
                         }
-                        if (window_is_exclusive &&
-                            mprotect(reinterpret_cast<void *>(page_addr), pg, PROT_NONE) != 0) {
-                            LOGE("cfi-shadow: empty exclusive page back to PROT_NONE failed");
+                        if (window_is_exclusive) {
+                            // mprotect(PROT_NONE) keeps the old VMA's anon_vma and
+                            // VM_ACCOUNT bit, so the emptied page stays a split 4 KiB
+                            // "---p ac" island between two "---p nr" shadow VMAs.
+                            // Re-creating the page with MAP_FIXED | MAP_NORESERVE drops
+                            // both, and naming it with PR_SET_VMA_ANON_NAME lets the
+                            // kernel merge it back into the neighbouring shadow VMAs.
+                            bool remapped = false;
+                            if (is_kernel_at_least_5_17()) {
+                                void *const mapped = mmap(
+                                    reinterpret_cast<void *>(page_addr), pg, PROT_NONE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
+                                    0);
+                                if (mapped == reinterpret_cast<void *>(page_addr)) {
+                                    remapped = true;
+                                    if (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                                              static_cast<unsigned long>(page_addr),
+                                              static_cast<unsigned long>(pg),
+                                              reinterpret_cast<unsigned long>("cfi shadow")) !=
+                                        0) {
+                                        LOGW("cfi-shadow: PR_SET_VMA_ANON_NAME failed");
+                                    }
+                                }
+                            }
+                            if (!remapped &&
+                                mprotect(reinterpret_cast<void *>(page_addr), pg, PROT_NONE) !=
+                                    0) {
+                                LOGE("cfi-shadow: empty exclusive page back to PROT_NONE failed");
+                            }
                         }
                     }
                 }
